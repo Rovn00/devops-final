@@ -1,0 +1,113 @@
+---
+- name: Deploy DevOps Final on Ubuntu
+  hosts: localhost
+  connection: local
+  become: true
+  vars:
+    deploy_path: /opt/devops-final
+
+  tasks:
+    - name: Check Docker CLI
+      ansible.builtin.command: docker --version
+      register: docker_cli
+      changed_when: false
+      failed_when: false
+
+    - name: Install Docker when absent
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: docker_cli.rc != 0
+
+    - name: Check Docker Compose
+      ansible.builtin.command: docker compose version
+      register: compose_cli
+      changed_when: false
+      failed_when: false
+
+    - name: Install Docker Compose v2 when absent
+      ansible.builtin.apt:
+        name: docker-compose-v2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: compose_cli.rc != 0
+
+    - name: Start Docker and enable it at boot
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create the application directory
+      ansible.builtin.file:
+        path: "{{ deploy_path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Copy files used for the app image
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ deploy_path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: preserve
+      loop:
+        - Dockerfile
+        - .dockerignore
+        - package.json
+        - package-lock.json
+        - src/
+      register: app_files
+
+    - name: Copy Compose and monitoring configuration
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ deploy_path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: preserve
+      loop:
+        - docker-compose.yml
+        - prometheus.yml
+        - grafana/
+      register: stack_files
+
+    - name: Read container IDs before deployment
+      ansible.builtin.command: docker compose ps --status running -q
+      args:
+        chdir: "{{ deploy_path }}"
+      register: containers_before
+      changed_when: false
+
+    - name: Reconcile the Compose stack
+      ansible.builtin.command: >-
+        docker compose up -d
+        {{ '--build' if app_files.changed else '' }}
+        {{ '--force-recreate' if (stack_files.changed and containers_before.stdout) else '' }}
+      args:
+        chdir: "{{ deploy_path }}"
+      changed_when: false
+
+    - name: Read deployment state and report container changes
+      ansible.builtin.command: docker compose ps --status running -q
+      args:
+        chdir: "{{ deploy_path }}"
+      register: containers_after
+      changed_when: >-
+        (containers_after.stdout_lines | sort)
+        != (containers_before.stdout_lines | sort)
+      failed_when: containers_after.rc != 0 or containers_after.stdout_lines | length != 3
+
+    - name: Check the application from the deployment host
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/health
+        status_code: 200
+      register: app_health
+      until: app_health is succeeded and app_health.json.status | default('') == 'ok'
+      retries: 10
+      delay: 2
